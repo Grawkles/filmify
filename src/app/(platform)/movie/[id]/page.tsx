@@ -2,6 +2,7 @@ import { getMovieDetails, getBackdropUrl, getPosterUrl, getProfileUrl, TMDBError
 import { serializeJsonLd } from '@/lib/json-ld';
 import { getCachedYouTubeTrailerId } from '@/lib/ai';
 import { isMovieAvailableOnVimeus, filterAvailableMovies } from '@/server/services/vimeus';
+import { resolveAvailableProvider } from '@/app/actions/playback';
 import MoviePlayer from '@/components/features/MoviePlayer';
 import UnavailableTitleNotice from '@/components/features/UnavailableTitleNotice';
 import MovieActions from '@/components/features/MovieActions';
@@ -40,9 +41,22 @@ export const revalidate = 3600;
 /**
  * Disponibilidad memoizada por petición: `generateMetadata` y el cuerpo
  * piden LO MISMO y sin esto sondeaban dos veces por visita.
+ *
+ * El aviso de «no disponible» solo sale cuando NINGÚN proveedor la tiene:
+ * basta con que Vimeus la tenga O que la cascada (VidAPI → VidCore → …)
+ * encuentre un proveedor sano. `resolveAvailableProvider` devuelve
+ * `degraded:true` solo cuando ninguno respondió.
  */
 const resolveMovieAvailability = cache((movieId: number) =>
     isMovieAvailableOnVimeus(movieId).catch(() => false),
+);
+
+const resolveMoviePlayback = cache((movieId: number) =>
+    resolveAvailableProvider({
+        tmdbId: movieId,
+        mediaType: 'movie',
+        viewKey: process.env.NEXT_PUBLIC_VIMEUS_VIEW_KEY ?? '',
+    }).catch(() => ({ providerId: 'vimeus' as const, url: '', degraded: true })),
 );
 
 function buildMovieMetadata(movie: Awaited<ReturnType<typeof getMovieDetails>>): Metadata {
@@ -151,13 +165,15 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
         // válida — pero eso ya pasaba, y peor: antes un fallo así devolvía un 404
         // completo. Un noindex temporal que se corrige al siguiente rastreo es
         // menos dañino que hacer desaparecer la página.
-        const [movie, isAvailable] = await Promise.all([
+        const [movie, vimeusAvailable, playback] = await Promise.all([
             getMovieDetails(movieId),
             resolveMovieAvailability(movieId),
+            resolveMoviePlayback(movieId),
         ]);
         if (!movie) return NOT_FOUND_METADATA;
 
         const metadata = buildMovieMetadata(movie);
+        const isAvailable = vimeusAvailable || !playback.degraded;
         return isAvailable
             ? metadata
             : { ...metadata, robots: { index: false, follow: true } };
@@ -181,13 +197,15 @@ function formatRuntime(minutes: number): string | null {
 }
 
 async function fetchMovieData(movieId: number) {
-    const [movie, isAvailable] = await Promise.all([
+    const [movie, vimeusAvailable, playback] = await Promise.all([
         getMovieDetails(movieId).catch((error) => {
             if (error instanceof TMDBError && error.status === 404) return null;
             throw error;
         }),
         resolveMovieAvailability(movieId),
+        resolveMoviePlayback(movieId),
     ]);
+    const isAvailable = vimeusAvailable || !playback.degraded;
 
     // Solo es 404 lo que TMDB no conoce. Que ningún proveedor lo tenga NO lo
     // convierte en inexistente: antes se devolvía null en ese caso y la página
